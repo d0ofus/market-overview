@@ -35,7 +35,7 @@ function dedupeSorted(values: string[]): string[] {
   return Array.from(new Set(values.map(normalizeTicker).filter(Boolean))).sort((a, b) => a.localeCompare(b));
 }
 
-function looksLikeCommonStock(symbol: string, securityName: string, etfFlag: string, testIssueFlag: string): boolean {
+export function looksLikeCommonStock(symbol: string, securityName: string, etfFlag: string, testIssueFlag: string): boolean {
   if (!symbol || !securityName) return false;
   if (normalizeTicker(etfFlag) === "Y") return false;
   if (normalizeTicker(testIssueFlag) === "Y") return false;

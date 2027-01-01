@@ -4786,6 +4786,7 @@ export function getPeerGroups(includeInactive = false) {
 }
 
 export function getPeerDirectory(params: {
+  includeUsEquity?: 1;
   q?: string;
   groupId?: string;
   groupType?: PeerGroupType | "";

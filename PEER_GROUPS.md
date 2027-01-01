@@ -32,6 +32,20 @@ Broad `company name contains` searches still scale with more rows read because w
 - Manual edits inside `/admin` own the live peer memberships.
 - There is no recurring peer sync job and no runtime peer-membership dependency on Finnhub or FMP.
 
+## Manual assignment
+
+The authenticated membership POST checks the group and looks up the exact ticker in D1, including the dot and hyphen spellings of US class A and B shares. The stored key wins when the match is unique. An active stock, equity or eligible `us_equity` can be assigned without a provider request or any change to its symbol row. A ticker-only display name is valid. For a class share the exchange must also be known. Inactive, deactivated, conflicting or unsupported listings require review in the symbol directory.
+
+Only a missing listing triggers a bounded Alpaca paper asset lookup. Yahoo can corroborate an asset-specific absence. A quote alone cannot establish active status. An inconclusive response returns 503. A confirmed unknown ticker and a missing group have distinct 404 codes. The separate admin ticker metadata endpoint continues to request live data.
+
+The Worker batches registration when needed, membership and audit in D1. Repeating a successful request leaves one membership and records each successful admin action. A seed cannot demote a manual assignment. The peer pages opt into `us_equity` through `includeUsEquity=1` on directory reads. Other directory clients retain their existing results.
+
+### Local regression checks
+
+- `npm run test -w worker -- test/peer test/provider-usage` runs the Worker and SQLite checks.
+- `npm run test -w web` includes the client contract and partial failure checks.
+- `npm run test:peer-membership` builds both workspaces and runs Chrome against loopback Next and Miniflare on ports 3099 and 8799. Run in a clean checkout with workspace dependencies installed and Chrome available, or set `CHROME_PATH` to its executable. The command uses a temporary in-memory D1 database, randomly generated test credentials and simulated outbound failures. It replaces the local web build with a test build pointing to loopback. Rebuild before using that output elsewhere.
+
 ## Seed / Import Workflow
 - Admin can trigger a seed import for a ticker from the Peer Groups admin panel.
 - Admin can also trigger batch bootstrap imports, or use the local `npm run bootstrap:peers -w worker` script to keep seeding in repeated batches.

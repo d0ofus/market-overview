@@ -1,5 +1,7 @@
 "use client";
 
+import { assignPeerTickers, peerFailureReason, peerRefreshWarning } from "@/lib/peer-membership";
+
 import { useRouter } from "next/navigation";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, BarChart3, ExternalLink, Info, Loader2, Plus, Search, ShieldCheck, Sparkles } from "lucide-react";
@@ -360,6 +362,7 @@ export function PeerGroupsDashboard() {
     setLoadingDirectory(true);
     setDirectoryError(null);
     getPeerDirectory({
+      includeUsEquity: 1,
       q: deferredQuery,
       groupId: groupFilter || undefined,
       limit: pageSize,
@@ -422,6 +425,7 @@ export function PeerGroupsDashboard() {
 
     setLoadingDetail(false);
     setLoadingMetrics(false);
+    return detailRes.status === "fulfilled";
   };
 
   const loadPerplexityLookup = async (tickerInput?: string | null, options: PerplexityLookupOptions = {}) => {
@@ -873,6 +877,16 @@ export function PeerGroupsDashboard() {
     setPerplexityCompareSelectedTickers(defaultPerplexityCompareTickers);
   };
 
+  const refreshMemberships = async (rootTicker: string, groupId: string) => {
+    try {
+      const nextGroups = await getPeerGroups();
+      setGroups(nextGroups.rows ?? []);
+      return !rootTicker || await loadTicker(rootTicker, { selectGroupId: groupId });
+    } catch {
+      return false;
+    }
+  };
+
   const addPerplexityPeerToCurrentGroup = async (tickerInput: string) => {
     const ticker = tickerInput.trim().toUpperCase();
     if (!ticker || !activeGroup || addingPerplexityPeerTicker) return;
@@ -885,14 +899,13 @@ export function PeerGroupsDashboard() {
     setPerplexityPeerAddMessage(null);
     try {
       const added = await addAdminPeerGroupMember(groupId, { ticker, source: "manual", confidence: 1 });
-      const nextGroups = await getPeerGroups();
-      setGroups(nextGroups.rows ?? []);
-      if (rootTicker) {
-        await loadTicker(rootTicker, { selectGroupId: groupId });
+      if (!await refreshMemberships(rootTicker, groupId)) {
+        setPerplexityPeerAddError(peerRefreshWarning);
+        return;
       }
       setPerplexityPeerAddMessage(`Added ${added.ticker} to ${groupName}.`);
     } catch (error) {
-      setPerplexityPeerAddError(error instanceof Error ? error.message : `Failed to add ${ticker} to ${groupName}.`);
+      setPerplexityPeerAddError(peerFailureReason(error));
     } finally {
       setAddingPerplexityPeerTicker(null);
     }
@@ -929,31 +942,20 @@ export function PeerGroupsDashboard() {
         setPerplexityGroupCreatedId(created.id);
       }
 
-      const addedTickers: string[] = [];
-      const failedTickers: string[] = [];
-      for (const ticker of tickersToAdd) {
-        try {
-          await addAdminPeerGroupMember(groupId, { ticker, source: "manual", confidence: 1 });
-          addedTickers.push(ticker);
-        } catch {
-          failedTickers.push(ticker);
-        }
-      }
-
-      const nextGroups = await getPeerGroups();
-      setGroups(nextGroups.rows ?? []);
-      if (rootTicker) {
-        await loadTicker(rootTicker, { selectGroupId: groupId });
-      }
+      const { added, failedTickers, errors } = await assignPeerTickers(tickersToAdd, (ticker) =>
+        addAdminPeerGroupMember(groupId, { ticker, source: "manual", confidence: 1 }));
+      const refreshed = await refreshMemberships(rootTicker, groupId);
+      if (!refreshed) errors.push(peerRefreshWarning);
+      if (errors.length) setPerplexityGroupError(errors.join(" "));
 
       const failedPeers = failedTickers.filter((ticker) => ticker !== rootTicker);
       setPerplexityGroupSelectedTickers(failedPeers);
       setPerplexityGroupMessage([
         `Created ${name}`,
-        `added ${addedTickers.length} ticker${addedTickers.length === 1 ? "" : "s"}`,
+        `added ${added} ticker${added === 1 ? "" : "s"}`,
         failedTickers.length ? `${failedTickers.length} failed` : null,
       ].filter(Boolean).join("; ") + ".");
-      if (failedTickers.length === 0) {
+      if (errors.length === 0) {
         setPerplexityGroupOpen(false);
         setPerplexityGroupCreatedId(null);
       }

@@ -1,5 +1,7 @@
 "use client";
 
+import { assignPeerTickers, peerFailureReason, peerRefreshWarning } from "@/lib/peer-membership";
+
 import * as Collapsible from "@radix-ui/react-collapsible";
 import { ChevronDown, ChevronUp, Loader2, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -142,13 +144,15 @@ export function PeerGroupsAdminPanel() {
         isActive: selected.isActive,
       } : EMPTY_FORM);
       if (nextId) {
-        const members = await getPeerDirectory({ groupId: nextId, limit: 100, offset: 0 });
+        const members = await getPeerDirectory({ includeUsEquity: 1, groupId: nextId, limit: 100, offset: 0 });
         setGroupMembers(members.rows ?? []);
       } else {
         setGroupMembers([]);
       }
+      return Boolean(selected || !preferredGroupId);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Failed to load peer-group admin data.");
+      return false;
     } finally {
       setLoading(false);
     }
@@ -180,7 +184,7 @@ export function PeerGroupsAdminPanel() {
       priority: String(next.priority ?? 0),
       isActive: next.isActive,
     });
-    void getPeerDirectory({ groupId: next.id, limit: 100, offset: 0 }).then((res) => setGroupMembers(res.rows ?? []));
+    void getPeerDirectory({ includeUsEquity: 1, groupId: next.id, limit: 100, offset: 0 }).then((res) => setGroupMembers(res.rows ?? []));
   }, [selectedGroupId, groups]);
 
   useEffect(() => {
@@ -249,7 +253,8 @@ export function PeerGroupsAdminPanel() {
       setTickerResults(mapTickerSearchRows(res.rows ?? []));
     } catch (error) {
       if (requestId !== tickerSearchRequestRef.current) return;
-      const messageText = error instanceof Error ? error.message : "Failed to search tickers.";
+      setTickerResults([]);
+      const messageText = peerFailureReason(error);
       setTickerSearchError(messageText);
       setMessage(messageText);
     } finally {
@@ -262,10 +267,13 @@ export function PeerGroupsAdminPanel() {
   const onSelectTicker = async (ticker: string) => {
     try {
       setSelectedTicker(ticker);
+      setSelectedTickerDetail(null);
       const detail = await getAdminPeerTickerDetail(ticker);
       setSelectedTickerDetail(detail);
+      return true;
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : `Failed to load ${ticker}.`);
+      setMessage(peerFailureReason(error));
+      return false;
     }
   };
 
@@ -274,7 +282,7 @@ export function PeerGroupsAdminPanel() {
     let offset = 0;
     let total = 0;
     do {
-      const res = await getPeerDirectory({ groupId, limit: GROUP_MEMBER_BATCH_PAGE_SIZE, offset });
+      const res = await getPeerDirectory({ includeUsEquity: 1, groupId, limit: GROUP_MEMBER_BATCH_PAGE_SIZE, offset });
       const rows = res.rows ?? [];
       for (const row of rows) {
         tickers.add(row.ticker.toUpperCase());
@@ -325,30 +333,22 @@ export function PeerGroupsAdminPanel() {
       const existingTickers = await loadGroupMemberTickerSet(targetGroupId).catch(() => new Set<string>());
       const alreadyExisting = uniqueTickers.filter((ticker) => existingTickers.has(ticker));
       const tickersToAdd = uniqueTickers.filter((ticker) => !existingTickers.has(ticker));
-      const addedTickers: string[] = [];
-      const failedTickers: string[] = [];
-
-      for (const ticker of tickersToAdd) {
-        try {
-          await addAdminPeerGroupMember(targetGroupId, { ticker, source: "manual", confidence: 1 });
-          addedTickers.push(ticker);
-        } catch {
-          failedTickers.push(ticker);
-        }
-      }
-
-      await load(targetGroupId);
-      if (selectedTicker && uniqueTickers.includes(selectedTicker.toUpperCase())) {
-        await onSelectTicker(selectedTicker);
-      }
-
+      const { added, failedTickers, errors } = await assignPeerTickers(tickersToAdd, (ticker) =>
+        addAdminPeerGroupMember(targetGroupId, { ticker, source: "manual", confidence: 1 }));
       setBatchSelectedTickers(failedTickers);
+      const refreshed = await load(targetGroupId);
+      const inspected = selectedTicker?.toUpperCase();
+      const needsRefresh = inspected && uniqueTickers.includes(inspected) && !failedTickers.includes(inspected);
+      const detailLoaded = !needsRefresh || await onSelectTicker(inspected);
+
       const summary = [
-        `Added ${addedTickers.length} ticker${addedTickers.length === 1 ? "" : "s"} to ${targetGroup?.name ?? "the selected peer group"}`,
+        `Added ${added} ticker${added === 1 ? "" : "s"} to ${targetGroup?.name ?? "the selected peer group"}`,
         alreadyExisting.length ? `${alreadyExisting.length} already existed` : null,
         failedTickers.length ? `${failedTickers.length} failed` : null,
       ].filter(Boolean).join(". ");
-      flashMessage(`${summary}.`, failedTickers.length ? 8000 : 5000);
+      const warning = refreshed && detailLoaded ? "" : " Refresh the page to check memberships.";
+      if (errors.length || warning) setMessage([summary + "." + warning, ...errors].join(" "));
+      else flashMessage(summary + ".");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Failed to add selected tickers to peer group.");
     } finally {
@@ -1116,17 +1116,21 @@ export function PeerGroupsAdminPanel() {
                       </select>
                       <button
                         className="rounded border border-accent/40 bg-accent/15 px-3 py-1.5 text-xs text-accent"
-                        disabled={!targetGroupId || !selectedTickerDetail.symbol.ticker || selectedTickerDetail.groups.some((group) => group.id === targetGroupId)}
+                        disabled={!targetGroupId || !selectedTickerDetail.symbol.ticker || !selectedTickerDetail.symbol.isActive || selectedTickerDetail.groups.some((group) => group.id === targetGroupId)}
                         onClick={async () => {
                           if (!targetGroupId || !selectedTickerDetail.symbol.ticker) return;
                           try {
                             const targetGroup = groups.find((group) => group.id === targetGroupId) ?? null;
                             await addAdminPeerGroupMember(targetGroupId, { ticker: selectedTickerDetail.symbol.ticker, source: "manual", confidence: 1 });
-                            await load(targetGroupId);
-                            await onSelectTicker(selectedTickerDetail.symbol.ticker);
+                            const refreshed = await load(targetGroupId);
+                            const inspected = await onSelectTicker(selectedTickerDetail.symbol.ticker);
+                            if (!refreshed || !inspected) {
+                              setMessage(peerRefreshWarning);
+                              return;
+                            }
                             flashMessage(`Added ${selectedTickerDetail.symbol.ticker} to ${targetGroup?.name ?? "the selected peer group"}.`);
                           } catch (error) {
-                            setMessage(error instanceof Error ? error.message : "Failed to add ticker to peer group.");
+                            setMessage(peerFailureReason(error));
                           }
                         }}
                         type="button"

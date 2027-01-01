@@ -2,6 +2,7 @@ import type { Env } from "./types";
 import { getOpsDb, isOpsDbRequired, OpsDbUnavailableError } from "./ops-db";
 
 export type ProviderUsageMeta = {
+  circuitScope?: "peer-registration";
   providerKey: string;
   endpointKey: string;
   caller: string;
@@ -467,7 +468,7 @@ export async function meteredFetch(
 ): Promise<Response> {
   const startedAt = Date.now();
   const providerKey = normalizeKey(meta.providerKey);
-  const circuit = providerCircuitFor(env, providerKey);
+  const circuit = providerCircuitFor(env, meta.circuitScope ? providerKey + "/" + meta.circuitScope : providerKey);
   if (circuit.openUntil > startedAt) {
     const retryAfterSeconds = Math.max(1, Math.ceil((circuit.openUntil - startedAt) / 1000));
     throw new Error(`Provider circuit open for ${providerKey}; retry-after=${retryAfterSeconds}`);
