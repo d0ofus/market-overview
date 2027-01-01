@@ -287,6 +287,7 @@ export async function queryPeerDirectory(
   env: Env,
   input: {
     q?: string | null;
+    includeUsEquity?: boolean;
     groupId?: string | null;
     groupType?: string | null;
     active?: string | null;
@@ -304,7 +305,9 @@ export async function queryPeerDirectory(
   const offset = Math.max(0, Number(input.offset ?? 0));
   const schemaReady = await hasPeerGroupSchema(env);
 
-  const where: string[] = ["(s.asset_class IS NULL OR s.asset_class IN ('equity', 'stock'))"];
+  const where: string[] = [input.includeUsEquity
+    ? "(s.asset_class IS NULL OR LOWER(s.asset_class) IN ('equity', 'stock', 'us_equity'))"
+    : "(s.asset_class IS NULL OR s.asset_class IN ('equity', 'stock'))"];
   const params: Array<string | number> = [];
 
   if (schemaReady && !q && !groupId && !groupType && active == null) {
@@ -367,7 +370,7 @@ export async function queryPeerDirectory(
       listingSource: string | null;
     }>();
 
-  const tickers = (symbolRows.results ?? []).map((row) => row.ticker.toUpperCase());
+  const tickers = (symbolRows.results ?? []).map((row) => input.includeUsEquity ? row.ticker : row.ticker.toUpperCase());
   const groupsByTicker = new Map<string, PeerGroupRecord[]>();
   if (schemaReady && tickers.length > 0) {
     const memberships = await env.DB.prepare(
@@ -428,8 +431,8 @@ export async function queryPeerDirectory(
   };
 }
 
-export async function loadPeerTickerDetail(env: Env, tickerInput: string): Promise<PeerTickerDetail | null> {
-  const ticker = normalizeTicker(tickerInput);
+export async function loadPeerTickerDetail(env: Env, tickerInput: string, exactStoredKey = false): Promise<PeerTickerDetail | null> {
+  const ticker = exactStoredKey ? tickerInput : normalizeTicker(tickerInput);
   if (!ticker) return null;
   const sharesOutstandingColumn = await hasSharesOutstandingColumn(env);
   const lifecycleReady = await hasSymbolDirectoryLifecycleColumns(env);
@@ -762,6 +765,15 @@ export async function deletePeerGroup(env: Env, groupId: string): Promise<void> 
   ]);
 }
 
+// Merge against the row at write time, including when a seed races an admin edit.
+export const membershipConflictSql = `ON CONFLICT(ticker, peer_group_id) DO UPDATE SET
+  source = CASE
+    WHEN ticker_peer_groups.source = 'manual' OR excluded.source = 'manual' THEN 'manual'
+    WHEN ticker_peer_groups.source = excluded.source THEN excluded.source
+    ELSE 'system' END,
+  confidence = COALESCE(excluded.confidence, ticker_peer_groups.confidence),
+  updated_at = CURRENT_TIMESTAMP`;
+
 export async function upsertTickerPeerMembership(
   env: Env,
   input: {
@@ -773,29 +785,10 @@ export async function upsertTickerPeerMembership(
 ): Promise<void> {
   if (!(await hasPeerGroupSchema(env))) throw new Error("Peer Groups schema is missing. Apply migration 0011_peer_groups.sql first.");
   const ticker = normalizeTicker(input.ticker);
-  const existing = await env.DB.prepare(
-    "SELECT source, confidence FROM ticker_peer_groups WHERE ticker = ? AND peer_group_id = ?",
-  )
-    .bind(ticker, input.peerGroupId)
-    .first<{ source: PeerMembershipSource | null; confidence: number | null }>();
-
   await env.DB.prepare(
-    `INSERT INTO ticker_peer_groups (ticker, peer_group_id, source, confidence, created_at, updated_at)
-     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-     ON CONFLICT(ticker, peer_group_id) DO UPDATE SET
-       source = ?,
-       confidence = ?,
-       updated_at = CURRENT_TIMESTAMP`,
-  )
-    .bind(
-      ticker,
-      input.peerGroupId,
-      mergeMembershipSource(existing?.source, input.source),
-      input.confidence ?? existing?.confidence ?? null,
-      mergeMembershipSource(existing?.source, input.source),
-      input.confidence ?? existing?.confidence ?? null,
-    )
-    .run();
+    `INSERT INTO ticker_peer_groups (ticker, peer_group_id, source, confidence)
+     VALUES (?, ?, ?, ?) ${membershipConflictSql}`,
+  ).bind(ticker, input.peerGroupId, input.source, input.confidence ?? null).run();
 }
 
 export async function removeTickerPeerMembership(env: Env, peerGroupId: string, tickerInput: string): Promise<void> {

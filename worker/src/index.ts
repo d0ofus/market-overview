@@ -81,6 +81,7 @@ import {
   peerGroupCreateSchema,
   peerGroupPatchSchema,
   peerMembershipCreateSchema,
+  peerTickerSchema,
   peerNormalizeSchema,
   peerSeedSchema,
   adminSymbolAddSchema,
@@ -117,6 +118,7 @@ import { loadConfig, upsertAudit } from "./db";
 import { refreshDailyBarsIncremental, type DailyBarStorageTarget } from "./daily-bars";
 import { computeAndStoreDailyMarketFeatures } from "./daily-market-features";
 import { getProvider } from "./provider";
+import { addPeerGroupMember, inspectPeerTicker, peerErrors, searchPeerTickers } from "./peer-membership-service";
 import { resolveTickerMeta } from "./symbol-resolver";
 import { fetchSec13fSnapshot, MANAGER_DEFS } from "./sec13f";
 import { resolveEtfSourceUrl, syncEtfConstituents } from "./etf";
@@ -248,7 +250,6 @@ import {
   queryPeerDirectory,
   removeTickerPeerMembership,
   updatePeerGroup,
-  upsertTickerPeerMembership,
 } from "./peer-groups-service";
 import { loadPeerMetrics, refreshPeerMetrics } from "./peer-metrics-service";
 import { getFedWatchSnapshot } from "./fedwatch-service";
@@ -4321,6 +4322,7 @@ app.get("/api/peer-groups/groups", async (c) => {
 
 app.get("/api/peer-groups/directory", async (c) => {
   const result = await queryPeerDirectory(c.env, {
+    includeUsEquity: c.req.query("includeUsEquity") === "1",
     q: c.req.query("q"),
     groupId: c.req.query("groupId"),
     groupType: c.req.query("groupType"),
@@ -6392,97 +6394,36 @@ app.post("/api/admin/symbols/add", async (c) => {
 
 app.get("/api/admin/peer-groups/ticker-search", async (c) => {
   if (!isAuthed(c.req.raw, c.env)) return c.json({ error: "Unauthorized" }, 401);
-  const q = String(c.req.query("q") ?? "").trim();
-  if (!q) return c.json({ rows: [] });
-  const qUpper = q.toUpperCase();
-  const resolveFallback = c.req.query("resolve") !== "0";
-  const requestedLimit = Number(c.req.query("limit") ?? 25);
-  const limit = Math.max(1, Math.min(50, Number.isFinite(requestedLimit) ? requestedLimit : 25));
-  const rows = await c.env.DB.prepare(
-    `SELECT ticker, name, exchange, sector, industry
-     FROM symbols
-     WHERE (asset_class IS NULL OR asset_class IN ('equity', 'stock')) AND (ticker = ? OR ticker LIKE ? OR name LIKE ? COLLATE NOCASE)
-     ORDER BY
-       CASE
-         WHEN ticker = ? THEN 0
-         WHEN ticker LIKE ? THEN 1
-         ELSE 2
-       END,
-       ticker ASC
-     LIMIT ?`,
-  )
-    .bind(qUpper, `${qUpper}%`, `%${q}%`, qUpper, `${qUpper}%`, limit)
-    .all<{ ticker: string; name: string | null; exchange: string | null; sector: string | null; industry: string | null }>();
-  const existing = rows.results ?? [];
-  if (resolveFallback && existing.length === 0 && /^[A-Z.\-^]{1,20}$/.test(qUpper)) {
-    const resolved = await resolveTickerMeta(qUpper, c.env);
-    if (resolved) {
-      return c.json({
-        rows: [{
-          ticker: resolved.ticker,
-          name: resolved.name,
-          exchange: resolved.exchange,
-          sector: null,
-          industry: null,
-        }],
-      });
-    }
-  }
-  return c.json({ rows: existing });
+  const result = await searchPeerTickers(c.env, {
+    q: c.req.query("q"),
+    limit: c.req.query("limit"),
+    resolve: c.req.query("resolve") !== "0",
+  });
+  return typeof result === "string" ? peerFailure(result) : c.json(result);
 });
+
+function peerFailure(code: keyof typeof peerErrors) {
+  const [status, error] = peerErrors[code];
+  console.warn("peer-assignment", code);
+  return Response.json({ code, error }, { status });
+}
 
 app.get("/api/admin/peer-groups/ticker/:ticker", async (c) => {
   if (!isAuthed(c.req.raw, c.env)) return c.json({ error: "Unauthorized" }, 401);
-  const detail = await loadPeerTickerDetail(c.env, c.req.param("ticker"));
-  if (!detail) {
-    const resolved = await resolveTickerMeta(c.req.param("ticker"), c.env);
-    if (!resolved) return c.json({ error: "Ticker not found." }, 404);
-    return c.json({
-      symbol: {
-        ticker: resolved.ticker,
-        name: resolved.name,
-        exchange: resolved.exchange,
-        sector: null,
-        industry: null,
-        sharesOutstanding: null,
-        persisted: false,
-        isActive: true,
-        listingSource: null,
-        catalogManaged: false,
-        catalogLastSeenAt: null,
-        deactivatedAt: null,
-      },
-      groups: [],
-    });
-  }
-  return c.json(detail);
+  const parsed = peerTickerSchema.safeParse(c.req.param("ticker"));
+  if (!parsed.success) return peerFailure("INVALID_TICKER");
+  const result = await inspectPeerTicker(c.env, parsed.data);
+  return typeof result === "string" ? peerFailure(result) : c.json(result);
 });
 
 app.post("/api/admin/peer-groups/:groupId/members", async (c) => {
   if (!isAuthed(c.req.raw, c.env)) return c.json({ error: "Unauthorized" }, 401);
-  const groupId = c.req.param("groupId");
-  const payload = peerMembershipCreateSchema.parse(await c.req.json());
-  const resolved = await resolveTickerMeta(payload.ticker, c.env);
-  if (!resolved) return c.json({ error: "Ticker not found." }, 400);
-  await c.env.DB.prepare(
-    `INSERT INTO symbols (ticker, name, exchange, asset_class, updated_at)
-     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(ticker) DO UPDATE SET
-       name = COALESCE(excluded.name, symbols.name),
-       exchange = COALESCE(excluded.exchange, symbols.exchange),
-       asset_class = COALESCE(symbols.asset_class, excluded.asset_class),
-       updated_at = CURRENT_TIMESTAMP`,
-  )
-    .bind(resolved.ticker, resolved.name, resolved.exchange ?? null, resolved.assetClass)
-    .run();
-  await upsertTickerPeerMembership(c.env, {
-    ticker: resolved.ticker,
-    peerGroupId: groupId,
-    source: payload.source,
-    confidence: payload.confidence ?? null,
-  });
-  await upsertAudit(c.env, "default", "PEER_GROUP_MEMBER_ADD", { groupId, ticker: resolved.ticker, payload });
-  return c.json({ ok: true, ticker: resolved.ticker });
+  const parsed = peerMembershipCreateSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return peerFailure(parsed.error.issues.some((issue) => issue.path[0] === "ticker") ? "INVALID_TICKER" : "INVALID_REQUEST");
+  }
+  const result = await addPeerGroupMember(c.env, c.req.param("groupId"), parsed.data);
+  return typeof result === "string" ? peerFailure(result) : c.json(result);
 });
 
 app.delete("/api/admin/peer-groups/:groupId/members/:ticker", async (c) => {

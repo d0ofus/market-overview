@@ -421,8 +421,12 @@ export const peerGroupPatchSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+export const peerTickerSchema = z.string().trim().max(20)
+  .regex(/^\^?[a-zA-Z][a-zA-Z0-9]*(?:[.-][a-zA-Z0-9]+)*$/)
+  .transform((v) => v.toUpperCase());
+
 export const peerMembershipCreateSchema = z.object({
-  ticker: z.string().min(1).transform((v) => v.toUpperCase()),
+  ticker: peerTickerSchema,
   source: z.enum(["manual", "fmp_seed", "finnhub_seed", "system"]).optional().default("manual"),
   confidence: z.number().nullable().optional(),
 });
